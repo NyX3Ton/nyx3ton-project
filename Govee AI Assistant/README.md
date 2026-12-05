@@ -851,6 +851,8 @@ Compose connects to the shared GGUF server. The server manages its own weight ca
 
 ## Supported controls
 
+Christmas String Lights 2 (H70C4, H70C5 and H70C7) appear under their Govee Home names after account discovery. Their cards show the string length, supported power and brightness controls, RGB color shortcuts, and a selector for scenes returned by Govee. Select a scene and click **Apply scene**, or ask the assistant to activate it by name. Restart the dashboard after pairing a new device.
+
 Not every device supports every control — `GoveeTools` checks each
 device's real capability list before acting and returns a clear error
 (listing what *is* available) if you ask for something unsupported.

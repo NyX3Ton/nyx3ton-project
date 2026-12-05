@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html, logging
+from functools import partial
 from typing import Protocol
 from govee_assistant import config
 
@@ -12,7 +13,7 @@ from gradio.themes.utils import colors as theme_colors, sizes as theme_sizes
 
 from govee_assistant import speech_to_text
 from govee_assistant.agent import GoveeAgent
-from govee_assistant.govee_client import Device, GoveeAPIError, GoveeClient
+from govee_assistant.govee_client import CHRISTMAS_STRING_LENGTHS, Device, GoveeAPIError, GoveeClient
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # quiet per-request HTTP noise
@@ -73,6 +74,8 @@ class ClientLike(Protocol):
     def get_state(self, sku: str, device_id: str) -> dict: ...
     def set_power(self, device: Device, on: bool) -> dict: ...
     def set_brightness(self, device: Device, percent: int) -> dict: ...
+    def set_color_rgb(self, device: Device, r: int, g: int, b: int) -> dict: ...
+    def set_scene(self, device: Device, scene_value: int | dict, instance: str = "lightScene") -> dict: ...
 
 THEME = SoftTheme(
                     primary_hue=theme_colors.indigo,
@@ -185,6 +188,8 @@ def build_ui(client: ClientLike, agent: AgentLike) -> gr.Blocks:
                         brightness_sliders: dict[str, gr.Slider] = {}
                         device_cards: dict[str, gr.Group] = {}
 
+                        color_actions = []
+                        scene_actions = []
                         for d in devices:
                             with gr.Group(elem_classes=["gv-device-card"]) as card:
                                 device_cards[d.device_id] = card
@@ -203,6 +208,18 @@ def build_ui(client: ClientLike, agent: AgentLike) -> gr.Blocks:
                                             lo = cap.value_range["min"] if cap.value_range else 1
                                             hi = cap.value_range["max"] if cap.value_range else 100
                                             brightness_sliders[d.device_id] = gr.Slider(lo, hi, value=lo, step=1, label="Brightness")
+
+                                if d.sku in CHRISTMAS_STRING_LENGTHS:
+                                    gr.Markdown(f"Christmas String Lights 2 · {CHRISTMAS_STRING_LENGTHS[d.sku]} m · {d.sku}")
+                                    if d.has("devices.capabilities.color_setting", "colorRgb"):
+                                        with gr.Row(elem_classes=["gv-actions"]):
+                                            for label, rgb in [("Red", (255, 0, 0)), ("Green", (0, 255, 0)), ("White", (255, 255, 255))]:
+                                                color_actions.append((gr.Button(label, size="sm"), d, rgb))
+                                    scenes = d.capability("devices.capabilities.dynamic_scene", "lightScene")
+                                    if scenes and scenes.options:
+                                        values = {o["name"]: o["value"] for o in scenes.options}
+                                        selector = gr.Dropdown(label="Light scene", choices=list(values), value=None)
+                                        scene_actions.append((gr.Button("Apply scene", size="sm"), selector, d, values))
 
             with gr.Column(scale=5, min_width=390):
                 with gr.Group(elem_id="gv-chat-panel", elem_classes=["gv-panel"]):
@@ -312,6 +329,21 @@ def build_ui(client: ClientLike, agent: AgentLike) -> gr.Blocks:
         refresh_btn.click(refresh_all, inputs=[show_offline], outputs=refresh_outputs)
         demo.load(refresh_all, inputs=[show_offline], outputs=refresh_outputs)
         show_offline.change(apply_offline_filter, inputs=[show_offline, online_status], outputs=all_card_outputs)
+
+        def apply_string_color(device, rgb, show):
+            client.set_color_rgb(device, *rgb)
+            return refresh_all(show)
+
+        def apply_string_scene(device, values, name, show):
+            if name not in values:
+                raise gr.Error("Select a light scene first.")
+            client.set_scene(device, values[name])
+            return refresh_all(show)
+
+        for button, device, rgb in color_actions:
+            button.click(partial(apply_string_color, device, rgb), inputs=[show_offline], outputs=refresh_outputs)
+        for button, selector, device, values in scene_actions:
+            button.click(partial(apply_string_scene, device, values), inputs=[selector, show_offline], outputs=refresh_outputs)
 
         for device_id, btn in power_buttons.items():
             btn.click(

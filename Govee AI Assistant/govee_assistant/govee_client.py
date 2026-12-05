@@ -17,6 +17,9 @@ BASE_URL = "https://openapi.api.govee.com"
 DEVICES_PATH = "/router/api/v1/user/devices"
 CONTROL_PATH = "/router/api/v1/device/control"
 STATE_PATH = "/router/api/v1/device/state"
+CHRISTMAS_STRING_LENGTHS = {"H70C4": 20, "H70C5": 30, "H70C7": 50}
+
+
 class GoveeAPIError(RuntimeError):
 
     def __init__(self, status_code: int, message: str):
@@ -106,6 +109,11 @@ class GoveeClient:
                     Capability(type=c["type"], instance=c["instance"], parameters=c.get("parameters", {}))
                     for c in raw.get("capabilities", [])
                     ]
+            if raw["sku"] in CHRISTMAS_STRING_LENGTHS:
+                try:
+                    self._add_string_scenes(raw["sku"], raw["device"], caps)
+                except (GoveeAPIError, requests.RequestException) as exc:
+                    logger.warning("Could not retrieve extra scenes for %s: %s", raw["sku"], exc)
             devices.append(Device(
                                     sku=raw["sku"],
                                     device_id=raw["device"],
@@ -115,6 +123,22 @@ class GoveeClient:
                                     ))
         self._device_cache = devices
         return devices
+
+    def _add_string_scenes(self, sku: str, device_id: str, caps: list[Capability]) -> None:
+        body = {"requestId": str(uuid.uuid4()), "payload": {"sku": sku, "device": device_id}}
+        response = self._request("POST", "/router/api/v1/device/scenes", body)
+        for raw in response.get("payload", {}).get("capabilities", []):
+            if (raw.get("type"), raw.get("instance")) != ("devices.capabilities.dynamic_scene", "lightScene"):
+                continue
+            existing = next((c for c in caps if c.type == raw["type"] and c.instance == raw["instance"]), None)
+            if existing is None:
+                existing = Capability(raw["type"], raw["instance"])
+                caps.append(existing)
+            options = {o["name"]: o for o in existing.options}
+            for option in raw.get("parameters", {}).get("options", []):
+                if option.get("name") and "value" in option:
+                    options[option["name"]] = option
+            existing.parameters["options"] = list(options.values())
 
     def get_device(self, device_id: str) -> Device:
         for d in self.list_devices():
@@ -167,5 +191,5 @@ class GoveeClient:
             kelvin = max(lo, min(hi, kelvin))
         return self.control(device.sku, device.device_id, "devices.capabilities.color_setting", "colorTemperatureK", kelvin)
 
-    def set_scene(self, device: Device, scene_value: int, instance: str = "lightScene") -> dict:
+    def set_scene(self, device: Device, scene_value: int | dict, instance: str = "lightScene") -> dict:
         return self.control(device.sku, device.device_id, "devices.capabilities.dynamic_scene", instance, scene_value)
