@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast, json, logging, re, torch
+import requests
 from typing import Any, Callable, Optional, Protocol
 
 from . import config, semantic_match
@@ -210,13 +211,38 @@ class DeviceNotFoundError(Exception):
 # ---------------------------------------------------------------------------
 # Backend loading: CUDA (+ optional bitsandbytes quantization) -> CPU
 # ---------------------------------------------------------------------------
+class LlamaServer:
+    """Apply the GGUF chat template and generate with the shared llama.cpp server."""
+
+    def __init__(self, base_url: str, model_id: str):
+        from .llama_runtime import ensure_server
+        self.base_url = ensure_server(base_url, model_id)
+
+    def apply_chat_template(self, messages, *, tools=None, **options) -> str:
+        payload = {"messages": messages, "chat_template_kwargs": {"enable_thinking": False}}
+        if tools:
+            payload["tools"] = tools
+        response = requests.post(f"{self.base_url}/apply-template", json=payload, timeout=30)
+        response.raise_for_status()
+        return response.json()["prompt"]
+
+    def generate(self, prompt: str, max_new_tokens: int) -> str:
+        response = requests.post(
+            f"{self.base_url}/completion",
+            json={"prompt": prompt, "n_predict": max_new_tokens, "stream": False},
+            timeout=(5, 300),
+        )
+        response.raise_for_status()
+        return response.json()["content"].strip()
+
+
 class ModelBackend:
     def __init__(
         self,
         model_id: str = config.GOVEE_LLM_MODEL,
         fallback_model_id: str = config.GOVEE_FALLBACK_MODEL,
     ):
-        if config.GOVEE_MODEL_RUNTIME != "transformers":
+        if config.GOVEE_MODEL_RUNTIME == "nemo":
             raise RuntimeError(
                 "GOVEE_MODEL_RUNTIME=nemo was requested, but the NeMo AutoModel "
                 "backend has not been implemented in this build. Set "
@@ -235,6 +261,9 @@ class ModelBackend:
         # large for available VRAM and even CPU load fails, or the repo is
         # unavailable), fall back to the configured secondary model.
         try:
+            if config.GOVEE_MODEL_RUNTIME == "llamacpp":
+                server = LlamaServer(config.GOVEE_LLAMA_BASE_URL, self.model_id)
+                return "llamacpp", server, server
             return self._load_model(self.model_id)
         except Exception:
             logger.exception("Failed to load primary model %s", self.model_id)
@@ -248,8 +277,10 @@ class ModelBackend:
     def _load_model(self, model_id: str) -> tuple[str, Any, Any]:
         from transformers import AutoProcessor, AutoModelForCausalLM
 
-        # Gemma 4 processor handles text (+ image/audio in multimodal paths).
-        # For text-only tool-calling we only use the text pathway.
+        model_class = AutoModelForCausalLM
+        if model_id == config.QWEN4_MODEL_ID:
+            from transformers import AutoModelForMultimodalLM
+            model_class = AutoModelForMultimodalLM
         processor = AutoProcessor.from_pretrained(model_id)
 
         quant_bits = config.QUANTIZE_BITS
@@ -261,6 +292,7 @@ class ModelBackend:
                 if quant_bits == 4:
                     load_kwargs["quantization_config"] = BitsAndBytesConfig(
                         load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
                         bnb_4bit_compute_dtype=torch.bfloat16,
                         bnb_4bit_use_double_quant=True,
                     )
@@ -282,7 +314,7 @@ class ModelBackend:
                         "Capping model placement at %s per GPU",
                         config.GOVEE_MAX_GPU_MEMORY,
                     )
-                model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+                model = model_class.from_pretrained(model_id, **load_kwargs)
                 return "cuda", model, processor
             except Exception:
                 logger.exception("CUDA load failed for %s, trying CPU", model_id)
@@ -293,11 +325,17 @@ class ModelBackend:
                             "Quantization requires CUDA — loading %s in float32. "
                             "Expect slow inference and high RAM usage.", model_id,
                             )
+        if model_id == config.QWEN4_MODEL_ID:
+            import psutil
+            if psutil.virtual_memory().available < 35_000_000_000 * 4:
+                raise MemoryError("Qwen4 CPU float32 weights require at least 140 GB of available RAM")
         cpu_kwargs: dict[str, Any] = {"torch_dtype": torch.float32}
-        model = AutoModelForCausalLM.from_pretrained(model_id, **cpu_kwargs)
+        model = model_class.from_pretrained(model_id, **cpu_kwargs)
         return "cpu", model, processor
 
     def generate(self, chat_text: str, max_new_tokens: int = 512) -> str:
+        if self.backend_name == "llamacpp":
+            return self.model.generate(chat_text, max_new_tokens)
         # processor(text=...) returns a BatchEncoding; .to() moves it to device in one call.
         inputs = self.processor(text=chat_text, return_tensors="pt")
         if self.backend_name == "cuda":

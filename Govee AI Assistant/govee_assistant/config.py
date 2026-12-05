@@ -25,14 +25,13 @@ GOVEE_API_KEY = os.environ.get("GOVEE_API_KEY")
 # as a fallback so existing .env files that still use it aren't silently
 # ignored - otherwise the app would quietly load the default model instead of
 # the one the user configured. Prefer GOVEE_LLM_MODEL going forward.
-GOVEE_LLM_MODEL = (os.getenv("GOVEE_LLM_MODEL") or os.getenv("GOVEE_MODEL_ID") or "unsloth/gemma-4-E4B-it")
+QWEN4_MODEL_ID = "unsloth/Qwen4-35B-A3B"
+GOVEE_LLM_MODEL = (os.getenv("GOVEE_LLM_MODEL") or os.getenv("GOVEE_MODEL_ID") or QWEN4_MODEL_ID)
 
-# Selects the model-loading implementation.  `transformers` is the current
-# production backend; `nemo` is accepted as an explicit future-facing option
-# so configuration can be shared before the NeMo backend is introduced.
-GOVEE_MODEL_RUNTIME = os.getenv("GOVEE_MODEL_RUNTIME", "transformers").strip().lower()
-if GOVEE_MODEL_RUNTIME not in {"transformers", "nemo"}:
-    raise ValueError("GOVEE_MODEL_RUNTIME must be either 'transformers' or 'nemo'")
+GOVEE_MODEL_RUNTIME = os.getenv("GOVEE_MODEL_RUNTIME", "llamacpp").strip().lower()
+if GOVEE_MODEL_RUNTIME not in {"llamacpp", "transformers", "nemo"}:
+    raise ValueError("GOVEE_MODEL_RUNTIME must be llamacpp, transformers or nemo")
+GOVEE_LLAMA_BASE_URL = os.getenv("GOVEE_LLAMA_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
 
 # Optional per-GPU cap passed to Transformers/Accelerate's `max_memory` map,
 # e.g. "10GiB" or "12288MiB". Empty lets the loader use available VRAM.
@@ -44,7 +43,7 @@ GOVEE_MAX_GPU_MEMORY: str | None = _max_gpu_memory or None
 # Optional secondary model tried only if the primary fails to load (e.g. the
 # primary is too large for the available VRAM). Empty = no fallback.
 GOVEE_FALLBACK_MODEL = os.getenv("GOVEE_FALLBACK_MODEL_ID", "").strip()
-QUANTIZE_BITS = int(os.getenv("QUANTIZE_BITS", "0"))
+QUANTIZE_BITS = int(os.getenv("QUANTIZE_BITS", "4"))
 
 # Agent architecture: "single" = the built-in tool-calling loop (GoveeAgent);
 # "workflow" = the LlamaIndex multi-agent AgentWorkflow (orchestrator.py).

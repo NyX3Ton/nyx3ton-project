@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-import json, os, re, smtplib, ssl, time, requests, truststore
-truststore.inject_into_ssl()
+import json, logging, os, re, smtplib, ssl, sys, time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+
+import requests
+import truststore
+
+truststore.inject_into_ssl()
 
 import gradio as gr
 import pandas as pd
@@ -24,8 +28,11 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 OPEN_METEO_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
 
+LLAMA_MODEL = "unsloth/Qwen4-35B-A3B"
+LLAMA_BASE_URL = (os.getenv("LLAMA_BASE_URL", "").strip() or "http://127.0.0.1:8080").rstrip("/")
+
 OPENVINO_MODEL_DIR = os.getenv("OPENVINO_MODEL_DIR", "").strip()
-OPENVINO_MODEL_ID = os.getenv("OPENVINO_MODEL_ID", "unsloth/Qwen3-4B-Instruct-2507").strip()
+OPENVINO_MODEL_ID = os.getenv("OPENVINO_MODEL_ID", "").strip()
 OPENVINO_DEVICE = os.getenv("OPENVINO_DEVICE", "CPU").strip() or "CPU"
 OPENVINO_WEIGHT_FORMAT = os.getenv("OPENVINO_WEIGHT_FORMAT", "int8").strip().lower()
 OV_CACHE_DIR = BASE_DIR / "ov_cache"
@@ -132,12 +139,14 @@ def resolve_model_path(model_id: str) -> tuple[str, str]:
         local = snapshot_download(model_id)
         return local, "downloaded"
 
-def download_model(model_id: str) -> None:
+def download_cuda_model(model_id: str) -> None:
     if not model_id:
         print("No model id configured (set CUDA_MODEL_ID). Nothing to download.")
         return
     path, source = resolve_model_path(model_id)
     print(f"Model '{model_id}' ready ({source}): {path}")
+
+
 class Reasoner:
     backend = "none"
 
@@ -154,6 +163,58 @@ class RuleBasedReasoner(Reasoner):
 
     def __init__(self, status: str = "Rule-based mode: no LLM backend enabled.") -> None:
         self.status = status
+
+
+class LlamaCppReasoner(Reasoner):
+    backend = "llamacpp"
+
+    def __init__(self) -> None:
+        self.ready = False
+        try:
+            response = requests.get(f"{LLAMA_BASE_URL}/v1/models", timeout=3)
+            response.raise_for_status()
+            model_ids = {model["id"] for model in response.json()["data"]}
+        except requests.ConnectionError:
+            self.status = f"Could not connect to llama.cpp at {LLAMA_BASE_URL}. Start the Qwen4 server and restart the app."
+            return
+        except (requests.RequestException, KeyError, TypeError) as exc:
+            self.status = f"llama.cpp unavailable at {LLAMA_BASE_URL}: {exc}"
+            return
+
+        if LLAMA_MODEL not in model_ids:
+            self.status = f"llama.cpp model '{LLAMA_MODEL}' is unavailable. Check the server's --alias option."
+            return
+
+        self.ready = True
+        self.status = f"llama.cpp model ready: {LLAMA_MODEL}"
+
+    def is_enabled(self) -> bool:
+        return self.ready
+
+    def generate(self, prompt: str, max_new_tokens: int = 180) -> str:
+        if not self.is_enabled():
+            return ""
+        try:
+            response = requests.post(
+                f"{LLAMA_BASE_URL}/v1/chat/completions",
+                json={
+                    "model": LLAMA_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0,
+                    "max_tokens": max_new_tokens,
+                },
+                timeout=(3, 180),
+            )
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            return content if isinstance(content, str) else ""
+        except (requests.RequestException, KeyError, IndexError, TypeError) as exc:
+            logging.getLogger(__name__).warning("llama.cpp request failed: %s", exc)
+            return ""
+
+
 class CudaReasoner(Reasoner):
     backend = "cuda"
 
@@ -162,13 +223,13 @@ class CudaReasoner(Reasoner):
         self.tokenizer: Any = None
         self.device = CUDA_DEVICE
 
+        if not CUDA_MODEL_ID:
+            self.status = "CUDA backend unavailable: set CUDA_MODEL_ID to a compatible Transformers model."
+            return
+
         available, detail = detect_cuda()
         if not available:
             self.status = f"CUDA backend unavailable: {detail}"
-            return
-
-        if not CUDA_MODEL_ID:
-            self.status = f"CUDA detected ({detail}) but CUDA_MODEL_ID is not configured."
             return
 
         try:
@@ -242,8 +303,8 @@ class OpenVINOReasoner(Reasoner):
             from optimum.intel import OVModelForCausalLM  # type: ignore[import-not-found]
         except Exception as exc:
             self.status = (
-                            "OpenVINO backend unavailable: missing dependencies. "
-                            f'Install: pip install "optimum[openvino]" nncf  ({exc})'
+                            "OpenVINO backend could not import Optimum Intel. "
+                            f'Install optimum-intel[openvino] in a compatible Python environment and run pip check ({exc}).'
                             )
             return
 
@@ -334,28 +395,27 @@ class OpenVINOReasoner(Reasoner):
 
 def build_reasoner() -> Reasoner:
     notes: list[str] = []
+    backends = {"llamacpp": LlamaCppReasoner, "cuda": CudaReasoner, "openvino": OpenVINOReasoner}
+    if REASONER_BACKEND == "rule":
+        return RuleBasedReasoner()
 
-    def try_cuda() -> Reasoner | None:
-        reasoner = CudaReasoner()
+    backend_order = [REASONER_BACKEND]
+    if REASONER_BACKEND == "auto":
+        backend_order = ["llamacpp"]
+        if CUDA_MODEL_ID:
+            backend_order.append("cuda")
+        if OPENVINO_MODEL_DIR or OPENVINO_MODEL_ID:
+            backend_order.append("openvino")
+
+    for name in backend_order:
+        reasoner_type = backends.get(name)
+        if reasoner_type is None:
+            notes.append(f"Unknown REASONER_BACKEND '{name}'. Choose auto, llamacpp, cuda, openvino, or rule.")
+            break
+        reasoner = reasoner_type()
+        if reasoner.is_enabled():
+            return reasoner
         notes.append(reasoner.status)
-        return reasoner if reasoner.is_enabled() else None
-
-    def try_openvino() -> Reasoner | None:
-        reasoner = OpenVINOReasoner()
-        notes.append(reasoner.status)
-        return reasoner if reasoner.is_enabled() else None
-
-    if REASONER_BACKEND == "cuda":
-        selected = try_cuda()
-    elif REASONER_BACKEND == "openvino":
-        selected = try_openvino()
-    elif REASONER_BACKEND == "rule":
-        selected = None
-    else:  # auto
-        selected = try_cuda() or try_openvino()
-
-    if selected is not None:
-        return selected
 
     fallback_status = "Rule-based mode (deterministic parsing). " + " | ".join(notes)
     return RuleBasedReasoner(fallback_status.strip())
@@ -571,12 +631,12 @@ class EmailAgent:
 
     def run(self,file_path: Path,summary: dict[str, Any],should_send: bool,recipient: str,trace: Trace) -> str:
         start = time.perf_counter()
-        recipient = (recipient or "").strip() or PREDEFINED_RECIPIENT
 
-        if not should_send:
+        if should_send is not True:
             trace.add("Email Agent", "Send email", "SKIPPED", "Dry run: send checkbox not enabled", start)
             return "Email Agent skipped: dry run mode."
 
+        recipient = (recipient or "").strip()
         recipients, invalid = self._parse_recipients(recipient)
 
         if invalid:
@@ -585,7 +645,7 @@ class EmailAgent:
             return detail
 
         if not recipients:
-            detail = "No recipient email provided. Enter one or more addresses (comma-separated) or set PREDEFINED_RECIPIENT."
+            detail = "Email skipped. Enter a recipient address and run the report again to send it."
             trace.add("Email Agent", "Send email", "SKIPPED", detail, start)
             return detail
 
@@ -649,6 +709,12 @@ class EmailAgent:
         trace.add("Email Agent", "Send email", "OK", f"Sent to: {recipient} ({security_label})", start)
         return f"Email sent to: {recipient}"
 
+if __name__ == "__main__" and "--download" in sys.argv:
+    if REASONER_BACKEND not in ("auto", "cuda") or not CUDA_MODEL_ID:
+        sys.exit("Start llama.cpp with -hf to download Qwen4, or configure CUDA_MODEL_ID to prefetch a CUDA model.")
+    download_cuda_model(CUDA_MODEL_ID)
+    sys.exit(0)
+
 REASONER = build_reasoner()
 PROMPT_AGENT = PromptAgent(REASONER)
 WEATHER_AGENT = WeatherAgent()
@@ -662,7 +728,7 @@ def run_pipeline(prompt: str,location_override: str,send_email: bool,recipient_e
     request_data = PROMPT_AGENT.run(prompt, location_override, trace)
     weather_payload = WEATHER_AGENT.run(request_data, trace)
     file_path, daily_df, summary = EXCEL_AGENT.run(weather_payload, trace)
-    email_status = EMAIL_AGENT.run(file_path, summary, bool(send_email), recipient_email, trace)
+    email_status = EMAIL_AGENT.run(file_path, summary, send_email, recipient_email, trace)
 
     total_sec = round(time.perf_counter() - started, 3)
     status = (
@@ -698,7 +764,7 @@ def build_ui() -> gr.Blocks:
                     # Agentic AI Weather Pipeline
 
                     **Prompt Agent -> Weather Agent -> Excel Agent -> Email Agent**  
-                    Local OpenVINO reasoning is optional. The workflow remains deterministic and auditable.
+                    Local Qwen4 can assist with location extraction. The workflow also supports deterministic parsing.
                     """
                     )
 
@@ -721,7 +787,7 @@ def build_ui() -> gr.Blocks:
                                         value=PREDEFINED_RECIPIENT,
                                         lines=3,
                                         placeholder="name@example.com",
-                                        info="Defaults to PREDEFINED_RECIPIENT; edit to send elsewhere. Validated before sending.",
+                                        info="Optional. Email requires a valid address here and the checkbox below.",
                                         )
                 send = gr.Checkbox(False, label="Send email to the recipient above")
                 run_btn = gr.Button("Run agent pipeline", variant="primary")
@@ -739,8 +805,6 @@ def build_ui() -> gr.Blocks:
                     ### Runtime status
 
                     `{REASONER.status}`
-
-                    The recipient email defaults to `PREDEFINED_RECIPIENT` but can be edited in the interface. The address is validated before sending, and SMTP credentials still come from environment variables.
                     """
                     )
 
@@ -749,16 +813,12 @@ def build_ui() -> gr.Blocks:
     return demo
 
 if __name__ == "__main__":
-    import sys
-    if "--download" in sys.argv:
-        download_model(CUDA_MODEL_ID)
-        sys.exit(0)
-
     app = build_ui()
+    server_name = os.getenv("GRADIO_SERVER_NAME", "127.0.0.1")
     launch_kwargs: dict[str, Any] = dict(
-                                        server_name=os.getenv("GRADIO_SERVER_NAME", "127.0.0.1"),
-                                        #server_port=int(os.getenv("GRADIO_SERVER_PORT", "7861")),
-                                        inbrowser=True,
+                                        server_name=server_name,
+                                        server_port=int(os.getenv("GRADIO_SERVER_PORT") or "7861"),
+                                        inbrowser=server_name in ("127.0.0.1", "localhost"),
                                         share=False,
                                         allowed_paths=[str(OUTPUT_DIR)],
                                         )

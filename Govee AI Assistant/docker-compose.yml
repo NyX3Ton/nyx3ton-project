@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# Govee AI Assistant — docker-compose for unsloth/gemma-4-E4B-it
+# Govee AI Assistant — docker-compose for unsloth/Qwen4-35B-A3B
 #
 # Prerequisites:
 #   1. NVIDIA Container Toolkit installed on the host.
@@ -41,9 +41,10 @@ services:
 
     # ── Volumes ─────────────────────────────────────────────────────────
     volumes:
-      # Named volume keeps the ~16 GB model weights across rebuilds.
+      # Named volume keeps the approximately 70 GB model weights across rebuilds.
       # First run downloads from HuggingFace; subsequent starts load from disk.
       - hf_cache:/app/.cache/huggingface
+      - llama_cache:/models
 
     # ── Configuration ───────────────────────────────────────────────────
     env_file:
@@ -56,18 +57,18 @@ services:
 
       # ── Model selection ──────────────────────────────────────────────
       # Change GOVEE_LLM_MODEL here without rebuilding the image.
-      GOVEE_LLM_MODEL: "unsloth/gemma-4-E4B-it"
+      GOVEE_LLM_MODEL: "unsloth/Qwen4-35B-A3B"
       # Current production loader. `nemo` is reserved until the optional
       # NVIDIA NeMo AutoModel backend and its dedicated image are added.
-      GOVEE_MODEL_RUNTIME: "transformers"
+      GOVEE_MODEL_RUNTIME: "${GOVEE_MODEL_RUNTIME:-llamacpp}"
+      LLAMA_CACHE: /models
+      GOVEE_LLAMA_BASE_URL: "${GOVEE_LLAMA_BASE_URL:-http://host.docker.internal:8080}"
       # Optional per-GPU VRAM placement cap, e.g. "10GiB". Leave commented
       # unless you need to reserve VRAM for another workload.
       # GOVEE_MAX_GPU_MEMORY: "10GiB"
 
       # ── Quantization ─────────────────────────────────────────────────
-      # 4  → 4-bit NF4  (~5 GB VRAM)  — good for 8 GB cards (RTX 3070 etc.)
-      # 8  → 8-bit      (~9 GB VRAM)  — better quality, needs 12 GB+
-      # 0  → full bf16  (~16 GB VRAM) — best quality, needs 24 GB+
+      # CUDA quantization: 4 (NF4), 8, or 0 (full precision).
       QUANTIZE_BITS: "4"
 
       # Optional final-answer writer--critic refinement. This adds up to two
@@ -86,4 +87,6 @@ volumes:
   # Persistent storage for HuggingFace model weights.
   # Location on host: docker volume inspect govee_hf_cache
   hf_cache:
+    driver: local
+  llama_cache:
     driver: local

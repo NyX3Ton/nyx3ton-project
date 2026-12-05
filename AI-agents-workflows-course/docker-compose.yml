@@ -4,16 +4,19 @@ services:
     image: agentic-weather-pipeline
     container_name: agentic-weather-pipeline
 
-    # Reuse your existing .env unchanged (SMTP creds, backend settings, etc.).
     env_file:
-      - .env
+      - path: .env
+        required: false
 
     environment:
-      # Inside a container the app must bind to all interfaces so the host can
-      # reach it. This takes precedence over any value in .env, and app.py reads
-      # it via os.getenv - so no code change is needed.
       GRADIO_SERVER_NAME: "0.0.0.0"
       GRADIO_SERVER_PORT: "7861"
+      LLAMA_BASE_URL: "${DOCKER_LLAMA_BASE_URL:-http://llama-server:8080}"
+
+    depends_on:
+      llama-server:
+        condition: service_healthy
+        required: false
 
     ports:
       - "7861:7861"
@@ -30,3 +33,34 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+  llama-server:
+    image: ghcr.io/ggml-org/llama.cpp:server-b12973
+    profiles: [local-model]
+    command:
+      - -hf
+      - "${LLAMA_HF_MODEL:-unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M}"
+      - --alias
+      - unsloth/Qwen4-35B-A3B
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - "4096"
+      - --reasoning
+      - "off"
+      - --no-mmproj
+    environment:
+      LLAMA_CACHE: /models
+    volumes:
+      - llama-models:/models
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 1h
+
+volumes:
+  llama-models:

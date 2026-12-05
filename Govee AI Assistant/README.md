@@ -369,21 +369,11 @@ tests.
 The local LLM and tool-calling agent — the core of the "AI" part. Three
 main pieces:
 
-**`ModelBackend`** — loads the configured local model (`GOVEE_LLM_MODEL`,
-default [`unsloth/gemma-4-E4B-it`](https://huggingface.co/unsloth/gemma-4-E4B-it)) via `transformers`:
+**Model runtime.** On native Windows, install llama.cpp (build b12973 or newer) with `winget install llama.cpp`, then open a fresh terminal. Alternatively, place the CUDA build of `llama-server.exe` and its matching DLLs on PATH. The Docker image includes llama-server.
 
-1. **CUDA** if `torch.cuda.is_available()`, with optional `bitsandbytes`
-   4-bit/8-bit quantization (`QUANTIZE_BITS`) — 4-bit lets the 8B Gemma-4 fit
-   a 12 GB GPU (~5–6 GB vs ~16 GB full precision).
-2. **Plain CPU** (float32) if CUDA loading fails.
-3. **Model-level fallback**: if the primary model can't be loaded at all
-   (e.g. too large for the available VRAM *and* CPU load fails, or the repo
-   is unavailable), `ModelBackend` retries with `GOVEE_FALLBACK_MODEL_ID`
-   (e.g. the smaller `unsloth/Qwen3.5-2B`). `self.model_id` then reflects
-   whatever actually loaded.
+Start Govee normally. When initializing the agent, it checks `GOVEE_LLAMA_BASE_URL` for the configured alias (native default `http://127.0.0.1:8080`, Compose default `http://host.docker.internal:8080`). If available, it reuses that server. Otherwise, for the default Qwen4 model it starts its own llama.cpp process on an available loopback port and loads `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`. Allow approximately 35.2 GB of disk space and internet access for the first download. Subsequent launches reuse llama.cpp's model cache (the `llama_cache` volume in Compose).
 
-`.generate()` and the tokenizer expose the same interface regardless of which
-model/backend loaded, so the tool-calling loop below doesn't need to know.
+The app waits up to one hour for its server and stops its own process on normal exit. If launch or model loading fails, Govee tries the configured Qwen3.5-2B Transformers fallback. The startup log identifies the active model and backend. Select `GOVEE_MODEL_RUNTIME=transformers` for in-process primary loading.
 
 **`GoveeTools`** — the actual functions the LLM is allowed to call, each
 wrapping `GoveeClient` with device resolution and capability checking:
@@ -460,8 +450,8 @@ answer using that feedback; `WriterCriticAgent` returns the refined result.
 The critic has **no tools** and runs only after the writer has finished its
 tool calls. That design is intentional: a critique pass must never retry a
 side-effecting operation such as switching a light or changing a fan speed.
-Both roles reuse the one loaded Gemma model, so enabling it does not download
-or keep a second 8B model in VRAM. It is a response-quality loop, not
+Both roles reuse the one loaded model, so enabling it does not download
+or keep a second model in VRAM. It is a response-quality loop, not
 autonomous fine-tuning or persistent self-modification.
 
 Enable it with `GOVEE_CRITIQUE_ENABLED=true`; keep
@@ -478,9 +468,9 @@ Set `GOVEE_AGENT_MODE=workflow` to swap the single `GoveeAgent` for a
 that **hand off** to each other, coordinated by the workflow. Both share one
 model in memory.
 
-The catch is that the local Gemma isn't a LlamaIndex function-calling LLM, so
+The catch is that the local backend isn't a LlamaIndex function-calling LLM, so
 `orchestrator.py` provides **`GemmaLocalLLM`**, a `CustomLLM` adapter that wraps
-`ModelBackend` (applying Gemma's chat template, then generating) — which lets
+`ModelBackend` (applying the active model's chat template, then generating) — which lets
 `ReActAgent` (text-based reasoning, no native tool-call API required) drive it.
 The existing `GoveeTools`/`InfoTools` methods are reused verbatim, wrapped as
 LlamaIndex `FunctionTool`s. **`OrchestratedAgent`** exposes the exact same
@@ -490,7 +480,7 @@ drop-in.
 **This is opt-in and off by default on purpose.** Multi-agent ReAct is the
 least reliable tool-calling path on a small local model — the model must emit
 clean `Thought/Action/Action Input/Answer` text, and every handoff is another
-slow `generate()`. The wiring is correct and tested; how well Gemma-4-E4B
+slow `generate()`. The wiring is correct and tested; how well the active model
 actually follows ReAct format is a tuning question. If it underperforms, set
 `GOVEE_AGENT_MODE=single` to fall straight back to the proven loop.
 
@@ -539,7 +529,7 @@ and five more tools in `build_tool_schema()`: `get_weather`, `get_news`,
   device-name matching (via the public `semantic_match.encode()`) — so
   there's one shared embedding model instead of LlamaIndex or Chroma
   pulling in a second one. Its public API is deliberately small and stable
-  (`add` / `recent` / `search`) so the custom Gemma tool-loop and
+  (`add` / `recent` / `search`) so the custom tool loop and
   `InfoTools` don't know or care that the backend is LlamaIndex:
   `search()` is a LlamaIndex retriever (semantic RAG, with an opt-in
   `similarity_cutoff` to drop weak matches), while `recent()` is a plain
@@ -682,12 +672,7 @@ If you have an NVIDIA GPU, install the CUDA build of `torch` matching your
 driver instead of the default CPU build — see the comment at the top of
 `requirements-agent.txt`.
 
-Gemma 4 support moves faster than the regular Transformers release cycle —
-the Docker image installs Transformers from the upstream `main` branch if
-the installed release doesn't yet recognize the `gemma4` architecture (see
-the Dockerfile's sanity-check step). Locally (outside Docker), `agent.py`'s
-backend order is CUDA first, then plain CPU — there's no OpenVINO fallback
-path.
+Qwen4 requires Transformers 5.26.0 or later. Docker checks for the `qwen4_moe` architecture at build time.
 
 **`ffmpeg` is optional for speech-to-text.** Microphone recordings are
 decoded in-process (stdlib `wave` + numpy), so voice normally works with no
@@ -712,12 +697,12 @@ itself, so this list and that file are always the same list.
 GOVEE_API_KEY=your-govee-api-key-here
 
 # Optional: override the local LLM.
-GOVEE_LLM_MODEL=unsloth/gemma-4-E4B-it
+GOVEE_LLM_MODEL=unsloth/Qwen4-35B-A3B
 
-# Model-loading implementation. `transformers` is the supported runtime.
+# Model-loading implementation. Choose llamacpp or transformers.
 # `nemo` is reserved for a future NVIDIA NeMo AutoModel backend; selecting it
 # today produces a clear startup error instead of silently using another loader.
-GOVEE_MODEL_RUNTIME=transformers
+GOVEE_MODEL_RUNTIME=llamacpp
 
 # Optional: per-GPU VRAM cap for model placement (Transformers/Accelerate
 # notation). Empty uses available VRAM. A tight cap can offload layers to CPU
@@ -727,9 +712,8 @@ GOVEE_MAX_GPU_MEMORY=
 # Optional: fallback model, loaded only if the primary fails to load.
 GOVEE_FALLBACK_MODEL_ID=unsloth/Qwen3.5-2B
 
-# Optional: quantization for the local LLM: 4 (NF4, ~5GB VRAM), 8 (~9GB),
-# or 0 for full bf16 (~16GB). Requires CUDA + bitsandbytes; ignored on CPU.
-QUANTIZE_BITS=0
+# CUDA quantization: 4 (NF4), 8, or 0 (full precision).
+QUANTIZE_BITS=4
 
 # Optional: agent architecture. "single" (default) = built-in tool-calling
 # loop; "workflow" = LlamaIndex multi-agent orchestration (see orchestrator.py).
@@ -836,11 +820,10 @@ works but is much slower.
 ## Running with Docker Compose
 
 This path runs the assistant in a Linux CUDA container for
-[`unsloth/gemma-4-E4B-it`](https://huggingface.co/unsloth/gemma-4-E4B-it), so your host Python install stays clean. It
+[`unsloth/Qwen4-35B-A3B`](https://huggingface.co/unsloth/Qwen4-35B-A3B), so your host Python install stays clean. It
 **requires an NVIDIA GPU** — the `Dockerfile` builds `FROM
 nvidia/cuda:12.6.1-cudnn-devel-ubuntu22.04` unconditionally; there is no
-CPU/OpenVINO container path anymore (see the comment block at the top of
-the `Dockerfile` for why the OpenVINO stack was removed from the build).
+CPU/OpenVINO container path.
 
 Prerequisites:
 
@@ -861,19 +844,10 @@ http://127.0.0.1:7860
 ```
 
 `QUANTIZE_BITS` (set in `docker-compose.yml`, default `4`) controls VRAM
-usage: `4` for 4-bit NF4 (~5 GB, good for 8 GB cards), `8` for 8-bit
-(~9 GB), or `0` for full bf16 (~16 GB, needs 24 GB+). `GOVEE_LLM_MODEL` can
+usage: `4` for 4-bit NF4, `8` for 8-bit, or `0` for full precision. `GOVEE_LLM_MODEL` can
 also be overridden there without rebuilding the image.
 
-Compose explicitly sets `GOVEE_LLM_MODEL=unsloth/gemma-4-E4B-it`, so the next
-`docker compose up --build` downloads and uses the Unsloth repository (or
-reuses it from `hf_cache` if already present). Set
-`GOVEE_CRITIQUE_ENABLED=true` in `docker-compose.yml` or your environment to
-turn on the optional writer–critic refinement.
-
-The Compose stack mounts one persistent named volume, `hf_cache`, for the
-~16 GB of downloaded model weights — the first run downloads them,
-subsequent starts load from the cached volume instead.
+Compose connects to the shared GGUF server. The server manages its own weight cache. Govee uses the persistent `hf_cache` volume for Transformers models, including its fallback.
 
 ## Supported controls
 

@@ -1,365 +1,174 @@
 # Agentic AI Weather Pipeline
 
-An explainable, multi-agent demo that turns a plain-language request into a formatted
-Excel weather report and (optionally) emails it. Four cooperating agents each perform one
-job, and every step is recorded in an auditable trace so you can see exactly what happened
-and why.
+Turn a plain-language forecast request into a formatted Excel workbook. This course demo uses four agents to interpret the request, fetch weather from Open-Meteo, build the report, and optionally deliver it by email. The Gradio interface shows what each step did and how long it took.
 
-The pipeline runs **fully deterministically without any GPU or language model**. An optional
-local LLM can assist with parsing, and the app automatically selects the best available
-inference backend: **CUDA → OpenVINO → rule-based**.
+[Quick start](#quick-start) · [Qwen4 setup](#run-qwen4-locally) · [Email delivery](#email-delivery) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
----
+## What changed
 
-## Table of contents
+- **Qwen4 on Windows and Docker.** The app now uses llama.cpp to serve Unsloth Qwen4-35B-A3B as its preferred local model. Both setups use the same 4-bit GGUF build. Qwen4 assists with location extraction. The app reads forecast length from the prompt and gets forecast values from Open-Meteo.
+- **Optional NVIDIA acceleration in Docker.** The new [CUDA Compose override](docker-compose.cuda.yml) gives the llama.cpp container access to the GPU. It requires the model server to be healthy before starting the weather app.
+- **Clearer fallback and shared dependencies.** Startup reports the selected backend and why a model could not be used. Automatic selection checks llama.cpp first, then any configured Transformers CUDA or OpenVINO backend, then uses rule-based parsing. Native Windows and Docker install the same [core Python dependencies](requirements.txt).
+- **Email requires explicit opt-in.** Sending requires both a checked box and a valid recipient in the form. Clearing a pre-filled address skips delivery while still generating the workbook.
 
-- [What it does](#what-it-does)
-- [Architecture](#architecture)
-- [Reasoning backends and device selection](#reasoning-backends-and-device-selection)
-- [Features](#features)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [Running the app](#running-the-app)
-- [Using the interface](#using-the-interface)
-- [Output files](#output-files)
-- [How explainability works](#how-explainability-works)
-- [Project structure](#project-structure)
-- [Troubleshooting](#troubleshooting)
-- [Security notes](#security-notes)
-- [License and disclaimer](#license-and-disclaimer)
+## Quick start
 
----
+Run commands from the directory containing [`app.py`](app.py). Forecasts require access to Open-Meteo's public API. The basic workflow runs with rule-based parsing and needs no GPU, model download, or API key. [Open-Meteo](https://open-meteo.com/)
 
-## What it does
+### Docker
 
-1. You type a request such as *"Please prepare a 3-day weather report for Bratislava and send it as Excel."*
-2. The **Prompt Agent** extracts the target location and the number of forecast days.
-3. The **Weather Agent** geocodes the location and fetches the forecast from the free
-   [Open-Meteo](https://open-meteo.com/) API (no API key required).
-4. The **Excel Report Agent** builds a styled `.xlsx` workbook with a summary, a daily
-   forecast table, and the full agent trace.
-5. The **Email Agent** optionally emails the workbook as an attachment to a recipient you
-   choose in the interface.
-
-Everything is exposed through a [Gradio](https://www.gradio.app/) web interface, including a
-live table of every agent action with timings and status codes.
-
----
-
-## Architecture
-
-```
-            ┌──────────────┐     ┌──────────────┐     ┌────────────────────┐     ┌─────────────┐
-  prompt →  │ Prompt Agent │ →   │ Weather Agent│ →   │ Excel Report Agent │ →   │ Email Agent │ → email
-            └──────┬───────┘     └──────┬───────┘     └─────────┬──────────┘     └──────┬──────┘
-                   │                    │                       │                       │
-                   └────────────────────┴───────── Trace ───────┴───────────────────────┘
-                                     (every step logged with status + elapsed time)
+```shell
+docker compose up --build -d
 ```
 
-| Agent | Responsibility | Key dependencies |
-|-------|----------------|------------------|
-| **Prompt Agent** | Parse the request into a location + forecast-day count. Uses regex rules, optionally refined by the local LLM. | `re`, optional reasoner |
-| **Weather Agent** | Geocode the location and fetch current + daily forecast data. | Open-Meteo Geocoding & Forecast APIs |
-| **Excel Report Agent** | Produce a styled multi-sheet `.xlsx` (Summary, Daily forecast, Agent trace). | `openpyxl`, `pandas` |
-| **Email Agent** | Validate the recipient address and send the workbook over SMTP with STARTTLS. | `smtplib`, `ssl`, `email` |
-| **SSL Verification** | Python script routes TLS verification through OS. | `truststore` |
+Open [the weather app](http://localhost:7861). Use Docker Compose 2.24 or newer for the optional `.env` file. [Docker Compose environment file reference](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/)
 
-The workflow never depends on LLM output. If no model is available, deterministic parsing
-handles everything end-to-end.
+### Native Windows
 
----
-
-## Reasoning backends and device selection
-
-The optional LLM helper improves location extraction from free-form prompts. On startup the
-app picks a backend in this order (in `auto` mode):
-
-1. **CUDA (PyTorch + Transformers)** — used when an NVIDIA GPU is detected *and* a model id
-   is configured. Loads a Hugging Face causal-LM on the GPU. Quantization is automatic: if
-   `bitsandbytes` is installed the model loads in 4-bit (so larger models fit in less VRAM),
-   otherwise it falls back to fp16.
-2. **OpenVINO GenAI** — Intel CPU / GPU / NPU runtime, used when an OpenVINO model directory
-   is configured.
-3. **Rule-based** — deterministic regex parsing. Always available; guarantees the pipeline
-   runs even with no GPU, no model, and none of the optional packages installed.
-
-**Recommended model:** `unsloth/Qwen3-4B-Instruct-2507` (instruction-tuned, no `<think>`
-output) runs on both backends. On CUDA, set it as `CUDA_MODEL_ID`. For OpenVINO, export the
-same model once and point `OPENVINO_MODEL_DIR` at the result:
-
-```bash
-pip install "optimum[openvino]"
-optimum-cli export openvino --model unsloth/Qwen3-4B-Instruct-2507 \
-    --weight-format int4 ./ov_qwen3_4b_instruct
-```
-
-The model is downloaded to the Hugging Face cache on first use and loaded from cache on later
-runs; pre-fetch it without launching the UI via `python app.py --download`. Pick a size that
-fits your hardware: a 4B model needs ~8 GB VRAM in fp16 (~3 GB in 4-bit). Use an **instruct**
-model — base models (e.g. `*-Base`) don't follow the extraction instruction, and pure
-"reasoning" models (e.g. DeepSeek-R1 distills) emit `<think>` text that breaks the JSON
-parser. The LLM only assists prompt parsing; the pipeline works fully without it.
-
-> **Note:** CUDA (NVIDIA) and OpenVINO (Intel) are distinct runtimes. OpenVINO does **not**
-> run on CUDA. The detection routine tries CUDA first and cleanly falls back to OpenVINO,
-> then to rule-based, logging the reason for each step in the runtime status.
-
-You can force a specific backend with the `REASONER_BACKEND` environment variable
-(`auto`, `cuda`, `openvino`, or `rule`). The active backend and its status are shown in the
-interface and printed in the pipeline result after every run.
-
----
-
-## Features
-
-- **Four-agent, single-responsibility design** that is easy to read and extend.
-- **Automatic CUDA detection** with graceful OpenVINO and rule-based fallback.
-- **Editable recipient email** in the UI, defaulting to an environment variable and
-  validated before any message is sent.
-- **Styled Excel output** with frozen headers, auto-sized columns, and three sheets.
-- **Full execution trace** — every agent step is timestamped with a status and detail.
-- **No API keys for weather data** — Open-Meteo is free and open.
-- **Dry-run by default** — email is only sent when you explicitly enable the checkbox.
-- **Configuration via environment variables** / `.env` file, nothing hard-coded.
-
----
-
-## Requirements
-
-- Python 3.10 or newer (the code uses modern typing syntax).
-- Required Python packages (see `requirements.txt`):
-  - `gradio`, `pandas`, `requests`, `python-dotenv`, `openpyxl`
-- Optional, only for local LLM assistance:
-  - CUDA backend: `torch`, `transformers` (plus an NVIDIA GPU and CUDA drivers)
-  - OpenVINO backend: `openvino-genai`
-
----
-
-## Installation
+Use Python 3.10 or newer. From PowerShell, create a virtual environment and start Gradio.
 
 ```powershell
-# 1. Clone the repository
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
-
-# 2. Create and activate a virtual environment
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1     # macOS/Linux: source .venv/bin/activate
-
-# 3. Install dependencies
-pip install -r requirements.txt
-
-# 4. Create your configuration
-copy .env.example .env           # macOS/Linux: cp .env.example .env
-
-# 5. (optional) install an LLM backend
-# pip install torch transformers          # NVIDIA CUDA
-# pip install openvino-genai              # Intel OpenVINO
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe app.py
 ```
 
----
+Open [the weather app](http://127.0.0.1:7861). To customize the app or enable SMTP, copy [`.env.example`](.env.example) to `.env` and edit the relevant values.
+
+### Create a report
+
+1. Enter **Prepare a 3-day weather report for Bratislava.** Use **Location override** to select a city directly and bypass model-based location extraction.
+2. Keep the **Send email to the recipient above** checkbox unchecked for a report-only run.
+3. Select **Run agent pipeline**, review the matched location and daily forecast, then download the workbook.
+
+The app defaults to three days when the prompt omits a number. The pipeline result shows the chosen backend, requested forecast length, and email status.
+
+## Run Qwen4 locally
+
+The model is `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`. Its two weight files total **35.2 GB**. llama.cpp downloads both on first launch, and the runtime needs additional memory for inference. The app expects the server to expose the alias `unsloth/Qwen4-35B-A3B`. [Unsloth model card](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [Weight files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)
+
+### Windows model server
+
+Use llama.cpp build **b12973 or newer**. For a standard Windows installation, run `winget install llama.cpp`, then open a new PowerShell window. For NVIDIA CUDA, extract the `llama-b12973-bin-win-cuda-12.4-x64.zip` and `cudart-llama-bin-win-cuda-12.4-x64.zip` archives from the same release into one directory. Run `.\llama-server.exe --list-devices` there to check GPU visibility. [llama.cpp release assets](https://github.com/ggml-org/llama.cpp/releases/tag/b12973)
+
+Start the model server. With the NVIDIA archives, run the same command using `.\llama-server.exe` in place of `llama serve`.
+
+```powershell
+llama serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M `
+  --alias unsloth/Qwen4-35B-A3B --host 127.0.0.1 --port 8080 `
+  --ctx-size 4096 --reasoning off --no-mmproj `
+  --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU
+```
+
+When the server is ready, run `.\.venv\Scripts\python.exe app.py` from the project directory in a second window. If Gradio was already running, restart it so it can select Qwen4. The **Runtime status** should show `llama.cpp model ready: unsloth/Qwen4-35B-A3B`.
+
+### Docker model server
+
+Choose the command for your hardware. The CPU profile runs llama.cpp in a separate container, and the NVIDIA override uses the CUDA-enabled image. Both images pin llama.cpp build b12973. The NVIDIA option requires Compose 2.30 or newer. On Windows, use Docker Desktop with the WSL 2 backend for GPU passthrough. [Docker Desktop GPU support](https://docs.docker.com/desktop/features/gpu/) · [Compose service reference](https://docs.docker.com/reference/compose-file/services/#gpus)
+
+```shell
+# CPU
+docker compose --profile local-model up --build -d
+
+# NVIDIA CUDA
+docker compose -f docker-compose.yml -f docker-compose.cuda.yml --profile local-model up --build -d
+```
+
+The weight files are cached in the `llama-models` volume. Reports are saved to `./Outputs` on the host. To inspect startup, run the following command and include the same `-f` options when using CUDA. If a download is interrupted, rerun the startup command with the existing cache volume.
+
+```shell
+docker compose --profile local-model logs -f llama-server
+```
+
+On a 12 GB GPU, the 35.2 GB quantization also uses system memory and disk-backed weights. The app container installs the core Python packages and sends requests to llama.cpp over HTTP. Qwen4 acceleration happens in the model server. [Unsloth llama.cpp guide](https://unsloth.ai/docs/models/qwen4#run-qwen4-in-llama-cpp)
+
+Check CUDA device visibility with this command.
+
+```shell
+docker compose -f docker-compose.yml -f docker-compose.cuda.yml --profile local-model run --rm --no-deps llama-server --list-devices
+```
+
+If you started the weather app before the model became available, restart the weather app and check **Runtime status**. To stop the stack, use `docker compose --profile local-model down` with the same `-f` options used at startup.
+
+## How the pipeline works
+
+```mermaid
+flowchart LR
+    A["Forecast request"] --> B["Prompt Agent"]
+    B --> C["Weather Agent"]
+    C --> D["Excel Report Agent"]
+    D --> E["Downloadable workbook"]
+    D --> F["Email Agent"]
+    F --> G["Optional SMTP delivery"]
+```
+
+| Agent | Responsibility |
+| --- | --- |
+| Prompt Agent | Extracts the city and forecast length. A local model can assist with the city, and the location override takes precedence. |
+| Weather Agent | Geocodes the city and retrieves current conditions and daily forecast data from Open-Meteo. |
+| Excel Report Agent | Writes a formatted workbook with a summary, forecast table, and the trace collected before the workbook is saved. |
+| Email Agent | Checks the form opt-in and recipient addresses, then attaches the workbook to an email when delivery is enabled. |
+
+The Gradio trace shows actions, status, and elapsed time through the email step. The Excel file is saved as `Outputs/weather_report_<Location>_<YYYYMMDD_HHMMSS>.xlsx` and contains the **Summary**, **Daily forecast**, and **Agent trace** sheets.
+
+## Email delivery
+
+For a report-only run, leave the checkbox unchecked or keep the recipient field empty. If `PREDEFINED_RECIPIENT` pre-fills the field, clearing it skips email even with the checkbox checked.
+
+To send the workbook, configure SMTP, enter one or more valid addresses in the form, and check **Send email to the recipient above**. Separate multiple addresses with commas, semicolons, or newlines. The pipeline result reports whether delivery was skipped, succeeded, or failed.
+
+Set `SMTP_HOST` and `SMTP_FROM` to enable delivery. If `SMTP_FROM` is unset, it defaults to `SMTP_USER`. The app logs in only when both `SMTP_USER` and `SMTP_PASSWORD` are set. STARTTLS on port 587 is the default. Keep SMTP credentials in your local `.env`.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill in the values you need. All variables are optional
-unless you want the Email Agent to actually send mail.
-
-```dotenv
-# --- Reasoning backend ---
-REASONER_BACKEND=auto            # auto | cuda | openvino | rule
-
-# CUDA (PyTorch + Transformers) — only used when an NVIDIA GPU is present
-CUDA_MODEL_ID=                   # e.g. Qwen/Qwen2.5-0.5B-Instruct  (empty = skip CUDA)
-CUDA_DEVICE=cuda:0
-
-# OpenVINO GenAI — Intel CPU/GPU/NPU
-OPENVINO_MODEL_DIR=              # path to an exported OpenVINO model (empty = skip)
-OPENVINO_DEVICE=CPU              # CPU | GPU | NPU
-
-# --- Email (SMTP) ---
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_SECURITY=starttls           # starttls | ssl | none
-SMTP_USER=you@example.com        # optional; login only happens if user+password set
-SMTP_PASSWORD=your_app_password  # optional
-SMTP_FROM=you@example.com
-PREDEFINED_RECIPIENT=default-recipient@example.com
-
-# --- Gradio server ---
-GRADIO_SERVER_NAME=127.0.0.1
-GRADIO_SERVER_PORT=7861
-```
+Copy [`.env.example`](.env.example) to `.env` when you need overrides. Compose loads the file at runtime. Start in `auto` mode for automatic backend selection, or choose `llamacpp`, `cuda`, `openvino`, or `rule` explicitly. Use `REASONER_BACKEND=rule` for a predictable rule-based demo that skips model checks.
 
 | Variable | Purpose | Default |
-|----------|---------|---------|
-| `REASONER_BACKEND` | Force a backend or let the app choose | `auto` |
-| `CUDA_MODEL_ID` | Hugging Face model id / local path for the CUDA backend | empty (disabled) |
-| `CUDA_DEVICE` | Torch device string | `cuda:0` |
-| `CUDA_QUANTIZATION` | `auto` (4-bit if bitsandbytes present, else fp16), `4bit`, or `fp16` | `auto` |
-| `OPENVINO_MODEL_DIR` | Path to an OpenVINO model directory | empty (disabled) |
-| `OPENVINO_DEVICE` | OpenVINO target device | `CPU` |
-| `SMTP_HOST` / `SMTP_PORT` | Mail server and port | — / `587` |
-| `SMTP_SECURITY` | Transport security: `starttls`, `ssl` (implicit, port 465), or `none` | `starttls` |
-| `SMTP_USER` / `SMTP_PASSWORD` | SMTP login credentials (optional; login only if both set) | — |
-| `SMTP_FROM` | From address | falls back to `SMTP_USER` |
-| `PREDEFINED_RECIPIENT` | Default recipient pre-filled in the UI | empty |
-| `GRADIO_SERVER_NAME` | Bind address | `127.0.0.1` |
-| `GRADIO_SERVER_PORT` | Bind port | `7861` |
+| --- | --- | --- |
+| `REASONER_BACKEND` | Select the reasoning backend at startup | `auto` |
+| `LLAMA_BASE_URL` | llama.cpp server URL on native Windows | `http://127.0.0.1:8080` |
+| `DOCKER_LLAMA_BASE_URL` | llama.cpp server URL from the app container | `http://llama-server:8080` |
+| `LLAMA_HF_MODEL` | GGUF model tag downloaded by the Compose model service | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` |
+| `CUDA_MODEL_ID`, `CUDA_DEVICE`, `CUDA_QUANTIZATION` | Optional Transformers model, Torch device, and precision | Empty model, `cuda:0`, `auto` |
+| `OPENVINO_MODEL_DIR`, `OPENVINO_MODEL_ID`, `OPENVINO_DEVICE`, `OPENVINO_WEIGHT_FORMAT` | Optional IR directory or model ID, device, and export format | Empty model settings, `CPU`, `int8` |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY` | Mail server, port, and transport mode | Empty host, `587`, `starttls` |
+| `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | SMTP login and sender address | Empty login. If `SMTP_FROM` is unset, the sender defaults to `SMTP_USER`. |
+| `PREDEFINED_RECIPIENT` | Optional address pre-filled in the form | Empty |
+| `GRADIO_SERVER_NAME`, `GRADIO_SERVER_PORT` | Native app bind address and port | `127.0.0.1`, `7861`. Compose binds to `0.0.0.0:7861` inside the container. |
 
-> **Gmail:** use an [App Password](https://support.google.com/accounts/answer/185833), not
-> your normal account password, and keep STARTTLS on port `587`.
+### Optional Transformers CUDA and OpenVINO backends
 
-### OpenVINO mode example
-
-```powershell
-$env:OPENVINO_MODEL_DIR="D:\models\openvino\Qwen2.5-1.5B-Instruct-int4"
-$env:OPENVINO_DEVICE="CPU"
-python app.py
-```
-
----
-
-## Running the app
-
-```bash
-python app.py
-```
-
-The Gradio interface opens automatically at `http://127.0.0.1:7861`. The console and the UI
-both report which reasoning backend was selected.
-
----
-
-## Run with Docker
-
-A `Dockerfile` and `docker-compose.yml` are included. The app runs the full pipeline
-(Prompt → Weather → Excel → Email) in deterministic **rule-based** mode — the optional
-CUDA/OpenVINO LLM backends are not bundled (they need a GPU or extra runtimes).
-
-```bash
-# 1. Create your .env (kept on the host, never baked into the image)
-cp .env.example .env        # then fill in SMTP_* for email
-
-# 2. Build and start
-docker compose up --build
-```
-
-Open `http://localhost:7861`.
-
-How it fits together:
-
-- Your existing **`.env` is used unchanged** via Compose `env_file` — no secrets are copied
-  into the image.
-- `app.py` is **unchanged**. Compose sets `GRADIO_SERVER_NAME=0.0.0.0` (so the app is
-  reachable from the host) and `GRADIO_SERVER_PORT=7861`; `app.py` already reads both from the
-  environment.
-- Generated reports are written to **`./Outputs`** on the host via a volume mount.
-- A healthcheck polls the Gradio root every 30s.
-
-Stop with `docker compose down`.
-
-**Enabling the LLM backends in Docker (advanced):** install `transformers`/`torch` (and use
-an NVIDIA CUDA base image plus `nvidia-container-toolkit` and a `deploy.resources` GPU
-reservation for CUDA), or install `openvino-genai` and mount an exported model directory for
-OpenVINO. Add a Hugging Face cache volume (e.g. `~/.cache/huggingface`) so models are not
-re-downloaded on each run.
-
----
-
-## Using the interface
-
-- **User prompt** — free-form request, e.g. *"3-day forecast for Vienna, email it."*
-- **Location override** — optional; pins the location for reliable demos and skips parsing.
-- **Forecast days** — 1 to 7.
-- **Recipient email** — pre-filled from `PREDEFINED_RECIPIENT`; edit it to send elsewhere.
-  The address is validated before anything is sent.
-- **Send email to the recipient above** — leave unchecked for a dry run (report only).
-- **Run agent pipeline** — executes all four agents.
-
-The results panel shows the pipeline summary, the generated Excel file for download, the
-agent trace, and the daily forecast table.
-
----
-
-## Output files
-
-Reports are written to an `Outputs/` folder next to `app.py`:
-
-```
-weather_report_<Location>_<YYYYMMDD_HHMMSS>.xlsx
-```
-
-Each workbook contains three sheets:
-
-- **Summary** — requested vs. matched location, coordinates, timezone, current conditions, source, timestamp.
-- **Daily forecast** — date, condition, min/max temperature, precipitation, max wind.
-- **Agent trace** — every agent step with status and elapsed time.
-
----
-
-## How explainability works
-
-The pipeline is "explainable AI" in the sense that **nothing is a black box**:
-
-- Each agent records a `Trace` event for every action (parse, geocode, fetch, build, send),
-  including a human-readable detail string and the time it took.
-- The trace is shown live in the UI and embedded as its own sheet in the Excel report.
-- The reasoning backend's status (CUDA / OpenVINO / rule-based, with the reason it was
-  chosen) is reported on every run.
-- Weather data comes from a single, citable public source (Open-Meteo), and the location the
-  API actually matched is shown next to the location you requested.
-
-This makes it easy to audit how a given report was produced and to reproduce it.
-
----
-
-## Project structure
-
-```
-.
-├── app.py                # the full application (agents, backends, Gradio UI)
-├── requirements.txt      # Python dependencies
-├── .env.example          # configuration template (copy to .env)
-├── Dockerfile            # container image for the pipeline
-├── docker-compose.yml    # one-command run (uses your .env, maps port 7861)
-├── .dockerignore         # keeps secrets/noise out of the build context
-├── .gitignore            # keeps .env and generated files out of git
-├── README.md             # this file
-└── Outputs/              # generated Excel reports (created at runtime)
-```
-
----
+- **Transformers CUDA** needs a compatible model in `CUDA_MODEL_ID`, a CUDA-enabled PyTorch build, and Transformers in the environment running `app.py`. With bitsandbytes and Accelerate available, `CUDA_QUANTIZATION=auto` can use 4-bit loading. [PyTorch installation selector](https://pytorch.org/get-started/locally/)
+- **OpenVINO** needs `optimum-intel[openvino]` and either `OPENVINO_MODEL_DIR` or `OPENVINO_MODEL_ID`. Install it in a dedicated environment and run `pip check` so conflicting Transformers versions are caught. For example, Optimum Intel 1.27.0 requires Transformers 4.45 through 4.57. [Optimum Intel 1.27.0 requirements](https://github.com/huggingface/optimum-intel/blob/v1.27.0/setup.py)
 
 ## Troubleshooting
 
-- **"Location was not detected"** — add an explicit location in the prompt or use the
-  Location override field.
-- **"Invalid recipient email address"** — the Email Agent validates the address; check for
-  typos. Sending is skipped until it is valid.
-- **"Missing email configuration"** — only `SMTP_HOST` and `SMTP_FROM` are required. The
-  email step is skipped (not failed) when they are absent. Authentication is optional.
-- **CUDA not used** — confirm `torch.cuda.is_available()` is `True`, that `CUDA_MODEL_ID` is
-  set, and that `torch`/`transformers` are installed. The runtime status explains the
-  fallback reason.
-- **Port already in use** — change `GRADIO_SERVER_PORT`.
+| Symptom | What to check |
+| --- | --- |
+| `docker-compose.cuda.yml` is missing | Run Compose from the updated project directory containing [the main Compose file](docker-compose.yml) and [the CUDA override](docker-compose.cuda.yml). |
+| Gradio shows rule-based mode | Check that llama.cpp finished loading. Use the Qwen4 alias above, verify the server URL, and restart the weather app if it started before the model. |
+| Model download or startup stalls | Check the model-server logs and available disk and system memory. After an interrupted download, retry startup with the existing cache volume. |
+| PyTorch is missing | This message belongs to the optional Transformers CUDA backend. For Qwen4, check the llama.cpp service and its CUDA image. For a Transformers model, verify PyTorch in the app's Python environment. |
+| Location was not detected | Name the city explicitly in the prompt or use **Location override**. |
+| Report generated but no email arrived | Check **Email status** in the pipeline result. Confirm the checkbox, recipient field, and SMTP settings. |
+| Port 7861 is in use | Set a different `GRADIO_SERVER_PORT` for native Windows. With Docker, edit the host port in the Compose `ports` mapping. |
 
----
+## Verification
 
-## Security notes
+- Native Windows and Docker smoke tests covered startup, rule-based fallback, and Excel report generation.
+- The Docker CUDA setup ran the full Qwen4 model on an NVIDIA GeForce RTX 4070 SUPER and extracted a city from a test prompt.
+- Simulated SMTP checks verified that an unchecked box or an empty recipient skips email even when a default recipient is configured.
 
-- Credentials are read from environment variables / `.env`; do **not** commit `.env`.
-  Add it to `.gitignore`.
-- Email transport security defaults to STARTTLS. Set `SMTP_SECURITY=ssl` for implicit-SSL
-  servers (port `465`), or `SMTP_SECURITY=none` for unencrypted relays (not recommended on
-  public networks).
-- The recipient field is validated, but you are responsible for who you send reports to.
+## Project files
 
----
+| Path | Purpose |
+| --- | --- |
+| [`app.py`](app.py) | Agents, model backends, and Gradio interface |
+| [`requirements.txt`](requirements.txt) | Shared core Python dependencies |
+| [`Dockerfile`](Dockerfile) | Lightweight weather app image |
+| [`docker-compose.yml`](docker-compose.yml) | Weather app and optional local model service |
+| [`docker-compose.cuda.yml`](docker-compose.cuda.yml) | NVIDIA GPU override and required model health check |
+| [`.env.example`](.env.example) | Shareable configuration template |
+| [`Legacy training/`](Legacy%20training/) | Earlier course notebooks and scripts |
 
-## License and disclaimer
-
-This is a demonstration project. Add a license of your choice (for example, MIT) before
-publishing. Weather data is provided by Open-Meteo under their terms of use. This software is
-provided "as is", without warranty of any kind.
+Commit the example configuration for GitLab and keep local credentials and generated reports out of version control. Forecast data comes from Open-Meteo, and the downloadable model is distributed under its own license. [Open-Meteo](https://open-meteo.com/) · [Unsloth model card](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)

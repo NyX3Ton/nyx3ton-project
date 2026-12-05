@@ -1,0 +1,6 @@
+gradio>=4.44
+openpyxl>=3.1
+pandas>=2.2
+python-dotenv>=1.0
+requests>=2.32
+truststore>=0.10
